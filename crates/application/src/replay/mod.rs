@@ -50,13 +50,29 @@ impl RecentRequests {
     ) -> Result<Vec<wire::Packet>> {
         app.check_account(session)?;
         let asset = app.asset_route(op, body);
-        let receipt_body = if matches!(asset, Some(AssetRoute::Discard)) {
+        let mail_send = matches!(op, wire::mailbox::SEND | wire::mailbox::MULTI_SEND);
+        let scoped;
+        let receipt_body = if mail_send {
+            let Some(sender) = session.mailbox_character() else {
+                return app.dispatch(session, op, body, at);
+            };
+            // 重选后仍保留寄件回执。只有原角色的同一请求才能重发确认。
+            scoped = [sender.to_le_bytes().as_slice(), body].concat();
+            if self.receipts.iter().any(|(n, id, b, _)| *n == seq && *id == op && b != &scoped) {
+                crate::diagnostics::reject("validate", "mail_sequence_changed");
+                return Ok(vec![wire::mailbox::compat_rejected(op, 17)?]);
+            }
+            scoped.as_slice()
+        } else if matches!(asset, Some(AssetRoute::Discard)) {
             &body[..4 + wire::u32at(body, 0)? as usize]
+        } else if op == 21 {
+            wire::shop::Purchase::buy_body(body).unwrap_or(body)
         } else {
             body
         };
         // 选角时的旧卖单仍交给场景静默处理，入城后再核对成交记录。
-        let track = (op == 22 && session.scene != Scene::Selection)
+        let track = mail_send || (op == 22 && session.scene != Scene::Selection)
+            || (op == wire::character::SKILL_INIT && session.can_reset_skills())
             || matches!(
                 asset,
                 Some(
@@ -137,6 +153,7 @@ impl RecentRequests {
             .as_ref()
             .filter(|run| walk && run.loaded)
             .map(|run| (run.id, run.room));
+        let had_account = session.account.is_some();
         let packets = app.dispatch_routed(session, op, body, at, asset)?;
         if op == 45 {
             self.pending_walk = LoadingRoom::current(session)
@@ -145,8 +162,10 @@ impl RecentRequests {
         {
             self.pending_walk = None;
         }
-        // 物品移动、买卖或取消选图可能静默返回，只有成功应答才占用序号。
-        if matches!(op, 19 | 21 | 22 | 132)
+        // 高阶建队失败或错区静默均须按当前资格重新判断，其他既有请求仍按成功应答记录。
+        let advanced_party = op == wire::CmdPacketType::SET_PARTY_INFO as u16
+            && wire::parsers::legions::advanced_party_request(body).is_some();
+        if (advanced_party || mail_send || matches!(op, 19 | 21 | 22 | 28 | 29 | 132 | wire::character::SKILL_INIT))
             && !packets
                 .iter()
                 .any(|p| p.kind == 1 && p.id == op && p.body.first() == Some(&1))
@@ -158,6 +177,14 @@ impl RecentRequests {
             return Ok(packets);
         }
         if track {
+            if op == wire::character::SKILL_INIT {
+                // 保留旧请求的防重记录，不再回送重置前的槽位、等级和点数。
+                for (_, id, _, ack) in &mut self.receipts {
+                    if matches!(*id, 28 | 29) {
+                        ack.clear();
+                    }
+                }
+            }
             if self.receipts.len() == 64 {
                 self.receipts.pop_front();
             }
@@ -174,7 +201,12 @@ impl RecentRequests {
             self.receipts
                 .push_back((seq, op, receipt_body.to_vec(), ack));
         } else if op == 7 {
-            self.receipts.retain(|(_, id, body, _)| match *id {
+            self.receipts.retain_mut(|(_, id, body, ack)| match *id {
+                // 重选后保留已执行技能操作的请求标记，不向新角色重放旧确认。
+                28 | 29 | wire::character::SKILL_INIT => {
+                    ack.clear();
+                    true
+                }
                 19 => {
                     body.first() == Some(&12)
                         || body.get(11) == Some(&12)
@@ -183,13 +215,13 @@ impl RecentRequests {
                 }
                 20 => body.first() == Some(&12),
                 // 重选后保留已成交的买卖记录，防止旧卖单再次卖出当前角色同格物品。
-                21 | 22 => true,
+                21 | 22 | wire::mailbox::SEND | wire::mailbox::MULTI_SEND => true,
                 wire::sorting::LOCK | wire::sorting::UNLOCK => body.first() == Some(&12),
                 wire::trade_locks::LOCK..=wire::trade_locks::CANCEL_UNLOCK => true,
                 wire::character::CREATE | wire::character::DELETE => true,
                 _ => matches!(*id, 18 | 305..=308 | 400 | 1422 | wire::consumables::USE),
             });
-        } else if matches!(op, 1 | 3) {
+        } else if matches!(op, 1 | 3) && had_account != session.account.is_some() {
             self.receipts.clear();
         }
         Ok(packets)

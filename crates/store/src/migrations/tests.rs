@@ -545,3 +545,86 @@ fn guild_funds_upgrade_from_v8_preserves_unsettled_mail_and_orders() -> Result<(
     assert!(apply(&db.transaction()?).is_err());
     Ok(())
 }
+
+#[test]
+fn mailbox_upgrade_from_v9_keeps_legacy_receipts_and_rolls_back_as_one_step() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    for script in &MIGRATIONS[..9] {
+        db.execute_batch(script)?;
+    }
+    db.execute_batch(
+        "INSERT INTO accounts VALUES(17),(23);
+         INSERT INTO characters(id,account,slot,state) VALUES(5,17,0,'{}'),(6,23,0,'{}');
+         INSERT INTO system_mail VALUES(5,'live',12,50,100,'pending'),(5,'old',12,50,100,'claimed');
+         INSERT INTO player_mail VALUES('return',5,6,'{}','{}',100,'returning');",
+    )?;
+    assert!(require_current(&db).is_err());
+    {
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE INDEX mailbox_by_letter ON characters(slot)")?;
+        assert!(apply(&tx).is_err());
+    }
+    assert_eq!(version(&db)?, 9);
+    assert!(db.prepare("SELECT * FROM mailbox_letters").is_err());
+    for _ in 0..2 {
+        let tx = db.transaction()?;
+        assert!(!apply(&tx)?);
+        require_current(&tx)?;
+        let preserved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM player_mail WHERE source='return' AND state='returning')
+             AND EXISTS(SELECT 1 FROM system_mail WHERE source='live' AND quantity=50 AND state='pending')
+             AND EXISTS(SELECT 1 FROM system_mail WHERE source='old' AND state='claimed')
+             AND NOT EXISTS(SELECT 1 FROM mailbox_letters) AND NOT EXISTS(SELECT 1 FROM mailbox_parts)",
+            [], |row| row.get(0),
+        )?;
+        assert!(preserved);
+        tx.commit()?;
+    }
+    db.execute_batch("ALTER TABLE mailbox_parts RENAME COLUMN letter TO missing")?;
+    assert!(require_current(&db).is_err());
+    Ok(())
+}
+
+#[test]
+fn collection_box_upgrade_from_schema10_preserves_legacy_assets_and_rollback() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    for script in &MIGRATIONS[..10] {
+        db.execute_batch(script)?;
+    }
+    db.execute_batch(
+        "INSERT INTO accounts VALUES(17),(23);
+         INSERT INTO characters(id,account,slot,state) VALUES(5,17,0,'{}'),(6,23,0,'{}');
+         INSERT INTO character_assets(character_id,revision,gold,next_item_id,warehouse_capacity)
+         VALUES(5,4,72,2,8);
+         INSERT INTO character_items(character_id,origin_character,id,template,quantity,container,slot,metadata)
+         VALUES(5,5,1,901,3,0,120,'{}');
+         INSERT INTO player_mail VALUES('return',5,6,'{}','{}',100,'returning');",
+    )?;
+    {
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE collection_box_items(conflict INTEGER)")?;
+        assert!(apply(&tx).is_err());
+    }
+    assert_eq!(version(&db)?, 10);
+    assert!(db.prepare("SELECT * FROM collection_box_accounts").is_err());
+    for _ in 0..2 {
+        let tx = db.transaction()?;
+        assert!(!apply(&tx)?);
+        require_current(&tx)?;
+        let preserved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM character_assets WHERE character_id=5 AND revision=4 AND gold=72 AND next_item_id=2)
+             AND EXISTS(SELECT 1 FROM character_items WHERE character_id=5 AND id=1 AND quantity=3 AND slot=120)
+             AND EXISTS(SELECT 1 FROM player_mail WHERE source='return' AND state='returning')
+             AND NOT EXISTS(SELECT 1 FROM collection_box_accounts) AND NOT EXISTS(SELECT 1 FROM collection_box_items)",
+            [], |row| row.get(0),
+        )?;
+        assert!(preserved);
+        assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        tx.commit()?;
+    }
+    db.execute_batch("ALTER TABLE collection_box_items RENAME COLUMN deposited_by TO missing")?;
+    assert!(require_current(&db).is_err());
+    Ok(())
+}

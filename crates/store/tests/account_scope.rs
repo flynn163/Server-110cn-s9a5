@@ -49,8 +49,13 @@ fn role(id: u16) -> Role {
         claimed_milestones: Vec::new(),
         created: false,
         last_town: None,
+        story_digest_level: None,
+        selected_collection_box: None,
         pending_tutorial: None,
         skipped_cinematics: Default::default(),
+        offer_skill_guides: Default::default(),
+        read_synopses: Default::default(),
+        dungeon_life_opening_seen: false,
         clear_potion: None,
     }
 }
