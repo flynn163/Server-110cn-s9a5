@@ -1,5 +1,6 @@
 pub mod asrahan;
 mod borderline;
+mod classic_advanced;
 mod combat;
 mod entrance;
 mod experience;
@@ -9,6 +10,8 @@ mod mist;
 #[cfg(test)]
 mod quest_chain;
 mod settlement;
+mod solidaris;
+mod storm;
 mod training;
 mod warpath;
 mod white_sea;

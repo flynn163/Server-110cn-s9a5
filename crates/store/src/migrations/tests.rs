@@ -34,6 +34,42 @@ fn empty_database_uses_registered_scripts_and_reopens_without_seeding() -> Resul
 }
 
 #[test]
+fn roster_layout_upgrade_from_v12_preserves_identity_and_scopes_positions() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    for script in &MIGRATIONS[..12] {
+        db.execute_batch(script)?;
+    }
+    db.execute_batch("INSERT INTO accounts VALUES(17),(23);
+        INSERT INTO account_hotkeys VALUES(17,x'0102');
+        INSERT INTO characters(id,account,slot,state,revision) VALUES
+            (7,17,4,'{}',42),(8,17,9,'{}',0),(9,23,4,'{}',0);")?;
+    db.execute_batch("CREATE INDEX character_roster_order ON characters(slot)")?;
+    let tx = db.transaction()?;
+    assert!(apply(&tx).is_err());
+    tx.rollback()?;
+    assert_eq!(version(&db)?, 12);
+    assert!(db.prepare("SELECT roster_order, roster_showcase FROM characters").is_err());
+    db.execute_batch("DROP INDEX character_roster_order")?;
+    let tx = db.transaction()?;
+    assert!(!apply(&tx)?);
+    assert_eq!(version(&tx)?, VERSION);
+    assert_eq!(tx.query_row("SELECT count(*) FROM characters WHERE roster_order IS NULL AND roster_showcase=0", [], |r| r.get::<_, i64>(0))?, 3);
+    tx.execute("UPDATE characters SET roster_order=0,roster_showcase=3 WHERE id=7", [])?;
+    assert!(tx.execute("UPDATE characters SET roster_order=0 WHERE id=8", []).is_err());
+    assert!(tx.execute("UPDATE characters SET roster_showcase=3 WHERE id=8", []).is_err());
+    tx.execute("UPDATE characters SET roster_order=0,roster_showcase=3 WHERE id=9", [])?;
+    assert_eq!(tx.query_row("SELECT slot,state,revision FROM characters WHERE id=7", [], |r| Ok((r.get::<_, u16>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?)))?, (4, "{}".into(), 42));
+    tx.commit()?;
+    let tx = db.transaction()?;
+    assert!(!apply(&tx)?);
+    assert_eq!(tx.query_row("SELECT count(*) FROM characters WHERE roster_showcase=3", [], |r| r.get::<_, i64>(0))?, 2);
+    assert_eq!(tx.query_row("SELECT hotkeys FROM account_hotkeys WHERE account_id=17", [], |r| r.get::<_, Vec<u8>>(0))?, [1, 2]);
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
 fn shortcut_stacks_upgrade_preserves_items_and_can_retry() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;
@@ -625,6 +661,60 @@ fn collection_box_upgrade_from_schema10_preserves_legacy_assets_and_rollback() -
         tx.commit()?;
     }
     db.execute_batch("ALTER TABLE collection_box_items RENAME COLUMN deposited_by TO missing")?;
+    assert!(require_current(&db).is_err());
+    Ok(())
+}
+
+#[test]
+fn account_hotkeys_upgrade_from_schema11_preserves_existing_settings() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    for script in &MIGRATIONS[..11] {
+        db.execute_batch(script)?;
+    }
+    db.execute_batch(
+        "INSERT INTO accounts VALUES(17),(23);
+         INSERT INTO characters(id,account,slot,state) VALUES(5,17,0,'{}');
+         INSERT INTO account_options VALUES(17,zeroblob(510));
+         INSERT INTO character_options VALUES(5,zeroblob(1024));
+         INSERT INTO account_quick_chat VALUES(17,0,zeroblob(300));",
+    )?;
+    {
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE account_hotkeys(conflict INTEGER)")?;
+        assert!(apply(&tx).is_err());
+    }
+    assert_eq!(version(&db)?, 11);
+    assert!(db.prepare("SELECT * FROM account_hotkeys").is_err());
+    {
+        let tx = db.transaction()?;
+        assert!(!apply(&tx)?);
+        require_current(&tx)?;
+        let preserved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM account_options WHERE account_id=17 AND length(options)=510)
+             AND EXISTS(SELECT 1 FROM character_options WHERE character_id=5 AND length(options)=1024)
+             AND EXISTS(SELECT 1 FROM account_quick_chat WHERE account_id=17 AND slot=0)
+             AND NOT EXISTS(SELECT 1 FROM account_hotkeys)",
+            [], |row| row.get(0),
+        )?;
+        assert!(preserved);
+        assert!(tx.execute("INSERT INTO account_hotkeys VALUES(17,zeroblob(0))", []).is_err());
+        assert!(tx.execute("INSERT INTO account_hotkeys VALUES(17,zeroblob(1400))", []).is_err());
+        assert!(tx.execute("INSERT INTO account_hotkeys VALUES(17,'text')", []).is_err());
+        assert!(tx.execute("INSERT INTO account_hotkeys VALUES(99,x'01')", []).is_err());
+        tx.execute("INSERT INTO account_hotkeys VALUES(17,x'010203')", [])?;
+        tx.commit()?;
+    }
+    let tx = db.transaction()?;
+    assert!(!apply(&tx)?);
+    require_current(&tx)?;
+    let hotkeys: Vec<u8> = tx.query_row(
+        "SELECT hotkeys FROM account_hotkeys WHERE account_id=17", [], |row| row.get(0),
+    )?;
+    assert_eq!(hotkeys, [1, 2, 3]);
+    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    tx.commit()?;
+    db.execute_batch("ALTER TABLE account_hotkeys RENAME COLUMN hotkeys TO missing")?;
     assert!(require_current(&db).is_err());
     Ok(())
 }
